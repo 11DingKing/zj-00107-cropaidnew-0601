@@ -1,0 +1,17 @@
+{
+  "name": "cropaid-drying-dispatch",
+  "version": "1.0.0",
+  "description": "跨区域粮食烘干能力互济调度系统",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "init-db": "node src/scripts/initData.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "sequelize": "^6.37.3",
+    "sqlite3": "^5.1.7",
+    "cors": "^2.8.5"
+  }
+}
