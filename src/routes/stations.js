@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const { Station } = require("../models");
 const { Op } = require("sequelize");
+const capacityLedger = require("../services/capacityLedger");
 
 router.get("/", async (req, res) => {
   try {
@@ -66,7 +67,9 @@ router.post("/", async (req, res) => {
       dailyCapacity,
       occupied,
       location,
-      available: dailyCapacity - occupied,
+      available:
+        capacityLedger.parseNum(dailyCapacity) -
+        capacityLedger.parseNum(occupied),
     });
 
     res.json({ code: 200, data: station, message: "创建成功" });
@@ -79,24 +82,14 @@ router.post("/", async (req, res) => {
 
 router.put("/:id", async (req, res) => {
   try {
-    const station = await Station.findByPk(req.params.id);
-    if (!station) {
-      return res.status(404).json({ code: 404, message: "站点不存在" });
+    const result = await capacityLedger.updateStationManual(
+      req.params.id,
+      req.body,
+    );
+    if (!result.valid) {
+      return res.status(400).json({ code: 400, message: result.reason });
     }
-
-    const { dailyCapacity, occupied } = req.body;
-    const updateData = { ...req.body };
-
-    if (dailyCapacity !== undefined && occupied !== undefined) {
-      updateData.available = dailyCapacity - occupied;
-    } else if (dailyCapacity !== undefined) {
-      updateData.available = dailyCapacity - station.occupied;
-    } else if (occupied !== undefined) {
-      updateData.available = station.dailyCapacity - occupied;
-    }
-
-    await station.update(updateData);
-    res.json({ code: 200, data: station, message: "更新成功" });
+    res.json({ code: 200, data: result.station, message: "更新成功" });
   } catch (error) {
     res
       .status(500)

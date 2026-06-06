@@ -1,289 +1,38 @@
 const { Op } = require("sequelize");
 const { Station, Demand, Dispatch, DispatchPlan } = require("../models");
 const sequelize = require("../config/database");
+const capacityLedger = require("./capacityLedger");
+const matchEngine = require("./matchEngine");
+const statisticsAggregator = require("./statisticsAggregator");
 
-const DISTRICT_DISTANCES = {
-  "北-南": 85,
-  "南-北": 85,
-  "北-东": 65,
-  "东-北": 65,
-  "北-西": 55,
-  "西-北": 55,
-  "南-东": 75,
-  "东-南": 75,
-  "南-西": 95,
-  "西-南": 95,
-  "东-西": 120,
-  "西-东": 120,
-};
-
-const COUNTY_DISTANCES = {
-  "清河县-临西县": 30,
-  "临西县-清河县": 30,
-  "清河县-南宫市": 55,
-  "南宫市-清河县": 55,
-  "清河县-故城县": 45,
-  "故城县-清河县": 45,
-  "清河县-内丘县": 75,
-  "内丘县-清河县": 75,
-  "临西县-威县": 40,
-  "威县-临西县": 40,
-  "临西县-临城县": 65,
-  "临城县-临西县": 65,
-  "南宫市-威县": 35,
-  "威县-南宫市": 35,
-  "南宫市-故城县": 70,
-  "故城县-南宫市": 70,
-  "威县-临西县": 40,
-  "临西县-威县": 40,
-  "故城县-景县": 35,
-  "景县-故城县": 35,
-  "景县-阜城县": 25,
-  "阜城县-景县": 25,
-  "内丘县-临城县": 20,
-  "临城县-内丘县": 20,
-};
-
-const TRANSPORT_CONFIG = {
-  COST_PER_KM_PER_TON: 2.5,
-  TRUCK_CAPACITY: 30,
-  TRUCK_SPEED: 60,
-  LOADING_UNLOADING_HOURS: 2,
-  LONG_DISTANCE_THRESHOLD: 60,
-  SPLIT_THRESHOLD: 80,
-};
-
-function calculateDistance(fromStation, toStation) {
-  if (fromStation.county === toStation.county) {
-    return 15;
-  }
-  const countyKey = `${fromStation.county}-${toStation.county}`;
-  if (COUNTY_DISTANCES[countyKey]) {
-    return COUNTY_DISTANCES[countyKey];
-  }
-  if (fromStation.district === toStation.district) {
-    return 50;
-  }
-  const districtKey = `${fromStation.district}-${toStation.district}`;
-  return DISTRICT_DISTANCES[districtKey] || 100;
-}
-
-function calculateTransportCost(distance, tons) {
-  return distance * tons * TRANSPORT_CONFIG.COST_PER_KM_PER_TON;
-}
-
-function calculateEstimatedArrivalHours(distance) {
-  const travelHours = (distance * 2) / TRANSPORT_CONFIG.TRUCK_SPEED;
-  return travelHours + TRANSPORT_CONFIG.LOADING_UNLOADING_HOURS;
-}
-
-function calculateEstimatedCapacity(distance) {
-  const roundTripsPerDay = Math.max(
-    1,
-    Math.floor(8 / ((distance * 2) / TRANSPORT_CONFIG.TRUCK_SPEED + 2)),
-  );
-  return roundTripsPerDay * TRANSPORT_CONFIG.TRUCK_CAPACITY;
-}
+const {
+  calculateDistance,
+  calculateTransportCost,
+  calculateEstimatedArrivalHours,
+  calculateEstimatedCapacity,
+  getUrgencyScore,
+  TRANSPORT_CONFIG,
+} = matchEngine;
 
 function validateDispatch(toStation, tons, checkPreOccupied = true) {
-  const available = parseFloat(toStation.available);
-  const dailyCapacity = parseFloat(toStation.dailyCapacity);
-  const occupied = parseFloat(toStation.occupied || 0);
-  const preOccupied = parseFloat(toStation.preOccupied || 0);
-
-  const remainingCapacity =
-    dailyCapacity - occupied - (checkPreOccupied ? preOccupied : 0);
-
-  if (tons > remainingCapacity) {
-    return {
-      valid: false,
-      reason: `超出可分配余量：站点可分配${remainingCapacity.toFixed(2)}吨（已用${occupied}吨，待审${preOccupied}吨），申请${tons}吨`,
-    };
-  }
-
-  if (tons > dailyCapacity) {
-    return {
-      valid: false,
-      reason: `超出日处理能力：站点日处理能力${dailyCapacity}吨，申请${tons}吨`,
-    };
-  }
-
-  return { valid: true };
-}
-
-function getUrgencyScore(demand) {
-  const levelScores = { critical: 100, urgent: 50, normal: 10 };
-  const daysBonus = Math.max(0, 10 - demand.urgentDays) * 2;
-  return levelScores[demand.urgencyLevel] + daysBonus;
+  return capacityLedger.validateCapacity(toStation, tons, { checkPreOccupied });
 }
 
 function getStationComprehensiveScore(station, fromStation, demand) {
-  const distance = calculateDistance(fromStation, station);
-  const available = parseFloat(station.available);
-  const dailyCapacity = parseFloat(station.dailyCapacity);
-  const cost = calculateTransportCost(distance, 1);
-
-  let score = 0;
-
-  if (station.district === demand.district) score += 50;
-  else if (station.district !== fromStation.district) score -= 30;
-
-  if (station.county === demand.county) score += 30;
-
-  score += (available / dailyCapacity) * 20;
-
-  score -= (distance / 100) * 40;
-
-  score -= (cost / 100) * 10;
-
-  return { score, distance, cost };
-}
-
-function generateDispatchItem(
-  fromStation,
-  toStation,
-  tons,
-  demand,
-  splitGroupId,
-  planId,
-) {
-  const distance = calculateDistance(fromStation, toStation);
-  const isCrossDistrict = fromStation.district !== toStation.district;
-  const transportCost = calculateTransportCost(distance, tons);
-  const costPerTon = transportCost / tons;
-  const estimatedCapacity = calculateEstimatedCapacity(distance);
-  const estimatedArrivalHours = calculateEstimatedArrivalHours(distance);
-  const isLongDistance = distance >= TRANSPORT_CONFIG.LONG_DISTANCE_THRESHOLD;
-
-  const dispatchDate = new Date();
-  dispatchDate.setDate(dispatchDate.getDate() + demand.urgentDays);
-
-  let remark = "";
-  if (isLongDistance) {
-    remark = `【长途调运】运距${distance}公里，预估${estimatedArrivalHours.toFixed(1)}小时到达，运力约${estimatedCapacity.toFixed(0)}吨/天`;
-  } else if (isCrossDistrict) {
-    remark = `跨${fromStation.district}→${toStation.district}片区调度，运距${distance}公里`;
-  } else {
-    remark = "同片区调度";
-  }
-
+  const result = matchEngine.scoreStation(station, fromStation, demand);
   return {
-    demandId: demand.id,
-    fromStationId: fromStation.id,
-    fromStationName: fromStation.name,
-    fromCounty: fromStation.county,
-    fromDistrict: fromStation.district,
-    toStationId: toStation.id,
-    toStationName: toStation.name,
-    toCounty: toStation.county,
-    toDistrict: toStation.district,
-    tons: parseFloat(tons.toFixed(2)),
-    deadline: dispatchDate,
-    isCrossDistrict,
-    distance,
-    transportCost: parseFloat(transportCost.toFixed(2)),
-    costPerTon: parseFloat(costPerTon.toFixed(2)),
-    estimatedCapacity: parseFloat(estimatedCapacity.toFixed(2)),
-    estimatedArrivalHours: parseFloat(estimatedArrivalHours.toFixed(1)),
-    isLongDistance,
-    isSplitDispatch: !!splitGroupId,
-    splitGroupId: splitGroupId || null,
-    planId: planId || null,
-    status: "created",
-    remark,
+    score: result.score,
+    distance: result.distance,
+    cost: result.costPerTon,
   };
 }
 
 function generateDispatchPlan(demand, fromStation, availableStations) {
-  let remainingTons = parseFloat(demand.remainingTons);
-  const dispatchItems = [];
-  const totalTons = remainingTons;
-
-  const sortedStations = availableStations
-    .map((station) => {
-      const { score, distance, cost } = getStationComprehensiveScore(
-        station,
-        fromStation,
-        demand,
-      );
-      return { station, score, distance, costPerTon: cost };
-    })
-    .sort((a, b) => b.score - a.score);
-
-  const splitGroupId = `SPLIT${Date.now().toString().slice(-8)}`;
-  const needSplit = remainingTons >= TRANSPORT_CONFIG.SPLIT_THRESHOLD;
-
-  for (const { station, distance, costPerTon } of sortedStations) {
-    if (remainingTons <= 0) break;
-
-    const stationAvailable = parseFloat(station.available);
-    if (stationAvailable <= 0) continue;
-
-    let assignTons = Math.min(
-      remainingTons,
-      stationAvailable,
-      parseFloat(station.dailyCapacity),
-    );
-
-    if (assignTons <= 0) continue;
-
-    const validation = validateDispatch(station, assignTons);
-    if (!validation.valid) continue;
-
-    const currentSplitGroupId = needSplit ? splitGroupId : null;
-    const dispatchItem = generateDispatchItem(
-      fromStation,
-      station,
-      assignTons,
-      demand,
-      currentSplitGroupId,
-      null,
-    );
-    dispatchItem.costPerTon = parseFloat(costPerTon.toFixed(2));
-    dispatchItems.push(dispatchItem);
-
-    remainingTons -= assignTons;
-  }
-
-  const totalCost = dispatchItems.reduce(
-    (sum, item) => sum + parseFloat(item.transportCost),
-    0,
-  );
-  const totalDistance = dispatchItems.reduce(
-    (sum, item) => sum + parseFloat(item.distance),
-    0,
-  );
-  const stationIds = [
-    ...new Set(dispatchItems.map((item) => item.toStationId)),
-  ];
-  const hasLongDistance = dispatchItems.some((item) => item.isLongDistance);
-  const hasSplitDispatch = dispatchItems.some((item) => item.isSplitDispatch);
-
-  const planType = demand.isExternal ? "external" : "normal";
-
-  let summary = `【${planType === "external" ? "省外代烘" : "常规调度"}方案】`;
-  summary += `需求${demand.totalTons}吨，拟分配${(totalTons - remainingTons).toFixed(2)}吨，`;
-  summary += `涉及${stationIds.length}个站点，`;
-  summary += `预估总成本${totalCost.toFixed(2)}元，`;
-  summary += `总运距${totalDistance.toFixed(2)}公里，`;
-  if (hasLongDistance) summary += "含长途调运，";
-  if (hasSplitDispatch) summary += "含拆分调度，";
-  if (remainingTons > 0)
-    summary += `剩余${remainingTons.toFixed(2)}吨暂无法分配`;
-
-  return {
+  return matchEngine.matchDemandToStations(
     demand,
-    planType,
-    totalTons: parseFloat((totalTons - remainingTons).toFixed(2)),
-    remainingTons: parseFloat(remainingTons.toFixed(2)),
-    totalCost: parseFloat(totalCost.toFixed(2)),
-    totalDistance: parseFloat(totalDistance.toFixed(2)),
-    stationCount: stationIds.length,
-    hasLongDistance,
-    hasSplitDispatch,
-    summary,
-    dispatchItems,
-  };
+    fromStation,
+    availableStations,
+  );
 }
 
 async function getOrCreateFromStation(demand) {
@@ -307,18 +56,13 @@ async function previewDispatchPlan(demandId) {
     return { code: 400, message: "需求已完成，无需调度" };
   }
 
-  const remainingTons = parseFloat(demand.remainingTons);
+  const remainingTons = capacityLedger.parseNum(demand.remainingTons);
   if (remainingTons <= 0) {
     return { code: 400, message: "需求已全部分配" };
   }
 
-  const availableStations = await Station.findAll({
-    where: {
-      status: "active",
-      available: { [Op.gt]: 0 },
-    },
-    order: [["available", "DESC"]],
-  });
+  const availableStations =
+    await capacityLedger.getActiveStationsWithAvailable(0);
 
   if (availableStations.length === 0) {
     return { code: 400, message: "当前没有可用的烘干站点" };
@@ -363,27 +107,18 @@ async function createDispatchPlan(demandId, operator) {
 
   try {
     for (const item of planData.dispatchItems) {
-      const toStation = await Station.findByPk(item.toStationId, {
+      const result = await capacityLedger.reservePreOccupied(
+        item.toStationId,
+        item.tons,
         transaction,
-        lock: transaction.LOCK.UPDATE,
-      });
-      if (!toStation) {
-        await transaction.rollback();
-        return { code: 400, message: `站点${item.toStationId}不存在` };
-      }
-
-      const validation = validateDispatch(toStation, item.tons, true);
-      if (!validation.valid) {
+      );
+      if (!result.valid) {
         await transaction.rollback();
         return {
           code: 400,
-          message: `站点${toStation.name}：${validation.reason}`,
+          message: `站点${item.toStationName || item.toStationId}：${result.reason}`,
         };
       }
-
-      toStation.preOccupied =
-        parseFloat(toStation.preOccupied || 0) + parseFloat(item.tons);
-      await toStation.save({ transaction });
     }
 
     const plan = await DispatchPlan.create(
@@ -455,17 +190,11 @@ async function reviewDispatchPlan(planId, action, remark, operator) {
     } else if (action === "reject") {
       plan.status = "rejected";
       for (const dispatch of plan.dispatches) {
-        const toStation = await Station.findByPk(dispatch.toStationId, {
+        await capacityLedger.releasePreOccupied(
+          dispatch.toStationId,
+          dispatch.tons,
           transaction,
-          lock: transaction.LOCK.UPDATE,
-        });
-        if (toStation) {
-          toStation.preOccupied = Math.max(
-            0,
-            parseFloat(toStation.preOccupied || 0) - parseFloat(dispatch.tons),
-          );
-          await toStation.save({ transaction });
-        }
+        );
       }
     } else if (action === "submit") {
       plan.status = "reviewing";
@@ -519,72 +248,56 @@ async function updateDispatchPlanItems(planId, dispatchUpdates, operator) {
       if (!dispatch) continue;
 
       const oldToStationId = dispatch.toStationId;
-      const oldTons = parseFloat(dispatch.tons);
+      const oldTons = capacityLedger.parseNum(dispatch.tons);
       let newToStationId =
         update.toStationId !== undefined ? update.toStationId : oldToStationId;
       let newTons =
-        update.tons !== undefined ? parseFloat(update.tons) : oldTons;
+        update.tons !== undefined
+          ? capacityLedger.parseNum(update.tons)
+          : oldTons;
 
       if (isPreOccupied) {
         if (oldToStationId === newToStationId) {
-          const tonsDiff = newTons - oldTons;
-          if (tonsDiff !== 0) {
-            const station = await Station.findByPk(oldToStationId, {
-              transaction,
-              lock: transaction.LOCK.UPDATE,
-            });
-            if (station) {
-              if (tonsDiff > 0) {
-                const validation = validateDispatch(station, tonsDiff, true);
-                if (!validation.valid) {
-                  await transaction.rollback();
-                  return {
-                    code: 400,
-                    message: `站点${station.name}：${validation.reason}`,
-                  };
-                }
-              }
-              station.preOccupied = Math.max(
-                0,
-                parseFloat(station.preOccupied || 0) + tonsDiff,
-              );
-              await station.save({ transaction });
-            }
+          const adjustResult = await capacityLedger.adjustPreOccupied(
+            oldToStationId,
+            oldTons,
+            newTons,
+            transaction,
+          );
+          if (!adjustResult.valid) {
+            await transaction.rollback();
+            return {
+              code: 400,
+              message: adjustResult.reason || "预占用调整失败",
+            };
           }
         } else {
-          const oldStation = await Station.findByPk(oldToStationId, {
+          await capacityLedger.releasePreOccupied(
+            oldToStationId,
+            oldTons,
             transaction,
-            lock: transaction.LOCK.UPDATE,
-          });
-          if (oldStation) {
-            oldStation.preOccupied = Math.max(
-              0,
-              parseFloat(oldStation.preOccupied || 0) - oldTons,
-            );
-            await oldStation.save({ transaction });
-          }
+          );
 
           const newStation = await Station.findByPk(newToStationId, {
             transaction,
-            lock: transaction.LOCK.UPDATE,
           });
           if (!newStation || newStation.status !== "active") {
             await transaction.rollback();
             return { code: 400, message: `站点${newToStationId}无效` };
           }
 
-          const validation = validateDispatch(newStation, newTons, true);
-          if (!validation.valid) {
+          const reserveResult = await capacityLedger.reservePreOccupied(
+            newToStationId,
+            newTons,
+            transaction,
+          );
+          if (!reserveResult.valid) {
             await transaction.rollback();
             return {
               code: 400,
-              message: `站点${newStation.name}：${validation.reason}`,
+              message: `站点${newStation.name}：${reserveResult.reason}`,
             };
           }
-
-          newStation.preOccupied =
-            parseFloat(newStation.preOccupied || 0) + newTons;
-          await newStation.save({ transaction });
         }
       }
 
@@ -603,7 +316,13 @@ async function updateDispatchPlanItems(planId, dispatchUpdates, operator) {
         }
 
         if (!isPreOccupied) {
-          const validation = validateDispatch(newStation, newTons, true);
+          const validation = capacityLedger.validateCapacity(
+            newStation,
+            newTons,
+            {
+              checkPreOccupied: true,
+            },
+          );
           if (!validation.valid) {
             await transaction.rollback();
             return {
@@ -618,37 +337,27 @@ async function updateDispatchPlanItems(planId, dispatchUpdates, operator) {
           return { code: 400, message: "吨数必须大于0" };
         }
 
-        const distance = calculateDistance(fromStation, newStation);
-        const isCrossDistrict = fromStation.district !== newStation.district;
-        const transportCost = calculateTransportCost(distance, newTons);
-        const costPerTon = transportCost / newTons;
-        const estimatedCapacity = calculateEstimatedCapacity(distance);
-        const estimatedArrivalHours = calculateEstimatedArrivalHours(distance);
-        const isLongDistance =
-          distance >= TRANSPORT_CONFIG.LONG_DISTANCE_THRESHOLD;
+        const item = matchEngine.buildDispatchItem(
+          fromStation,
+          newStation,
+          newTons,
+          demand,
+          { splitGroupId: dispatch.splitGroupId, planId: dispatch.planId },
+        );
 
         dispatch.toStationId = newStation.id;
         dispatch.toStationName = newStation.name;
         dispatch.toCounty = newStation.county;
         dispatch.toDistrict = newStation.district;
         dispatch.tons = newTons;
-        dispatch.distance = distance;
-        dispatch.isCrossDistrict = isCrossDistrict;
-        dispatch.transportCost = parseFloat(transportCost.toFixed(2));
-        dispatch.costPerTon = parseFloat(costPerTon.toFixed(2));
-        dispatch.estimatedCapacity = parseFloat(estimatedCapacity.toFixed(2));
-        dispatch.estimatedArrivalHours = parseFloat(
-          estimatedArrivalHours.toFixed(1),
-        );
-        dispatch.isLongDistance = isLongDistance;
-
-        let remark = "";
-        if (isLongDistance) {
-          remark = `【长途调运】运距${distance}公里，预估${estimatedArrivalHours.toFixed(1)}小时到达，运力约${estimatedCapacity.toFixed(0)}吨/天`;
-        } else if (isCrossDistrict) {
-          remark = `跨${fromStation.district}→${newStation.district}片区调度，运距${distance}公里`;
-        }
-        dispatch.remark = remark;
+        dispatch.distance = item.distance;
+        dispatch.isCrossDistrict = item.isCrossDistrict;
+        dispatch.transportCost = item.transportCost;
+        dispatch.costPerTon = item.costPerTon;
+        dispatch.estimatedCapacity = item.estimatedCapacity;
+        dispatch.estimatedArrivalHours = item.estimatedArrivalHours;
+        dispatch.isLongDistance = item.isLongDistance;
+        dispatch.remark = item.remark;
       }
 
       await dispatch.save({ transaction });
@@ -659,19 +368,19 @@ async function updateDispatchPlanItems(planId, dispatchUpdates, operator) {
       transaction,
     });
 
-    plan.totalTons = parseFloat(
+    plan.totalTons = capacityLedger.parseNum(
       updatedDispatches
-        .reduce((sum, d) => sum + parseFloat(d.tons), 0)
+        .reduce((sum, d) => sum + capacityLedger.parseNum(d.tons), 0)
         .toFixed(2),
     );
-    plan.totalCost = parseFloat(
+    plan.totalCost = capacityLedger.parseNum(
       updatedDispatches
-        .reduce((sum, d) => sum + parseFloat(d.transportCost), 0)
+        .reduce((sum, d) => sum + capacityLedger.parseNum(d.transportCost), 0)
         .toFixed(2),
     );
-    plan.totalDistance = parseFloat(
+    plan.totalDistance = capacityLedger.parseNum(
       updatedDispatches
-        .reduce((sum, d) => sum + parseFloat(d.distance), 0)
+        .reduce((sum, d) => sum + capacityLedger.parseNum(d.distance), 0)
         .toFixed(2),
     );
     plan.stationCount = new Set(
@@ -726,41 +435,32 @@ async function issueDispatchPlan(planId, operator) {
     }
 
     const demand = plan.demand;
-    let remainingTons = parseFloat(demand.remainingTons);
+    let remainingTons = capacityLedger.parseNum(demand.remainingTons);
 
     for (const dispatch of plan.dispatches) {
-      const toStation = await Station.findByPk(dispatch.toStationId, {
+      const result = await capacityLedger.transferPreToOccupied(
+        dispatch.toStationId,
+        dispatch.tons,
         transaction,
-        lock: transaction.LOCK.UPDATE,
-      });
-
-      const validation = validateDispatch(toStation, dispatch.tons, false);
-      if (!validation.valid) {
+      );
+      if (!result.valid) {
         await transaction.rollback();
         return {
           code: 400,
-          message: `站点${toStation.name}：${validation.reason}`,
+          message: result.reason || "产能转移失败",
         };
       }
-
-      toStation.preOccupied = Math.max(
-        0,
-        parseFloat(toStation.preOccupied || 0) - parseFloat(dispatch.tons),
-      );
-      toStation.occupied =
-        parseFloat(toStation.occupied) + parseFloat(dispatch.tons);
-      await toStation.save({ transaction });
 
       dispatch.status = "created";
       await dispatch.save({ transaction });
 
-      remainingTons -= parseFloat(dispatch.tons);
+      remainingTons -= capacityLedger.parseNum(dispatch.tons);
     }
 
-    demand.remainingTons = parseFloat(remainingTons.toFixed(2));
+    demand.remainingTons = capacityLedger.parseNum(remainingTons.toFixed(2));
     if (remainingTons <= 0) {
       demand.status = "completed";
-    } else if (remainingTons < parseFloat(demand.totalTons)) {
+    } else if (remainingTons < capacityLedger.parseNum(demand.totalTons)) {
       demand.status = "partial";
     }
     await demand.save({ transaction });
@@ -805,17 +505,11 @@ async function cancelDispatchPlan(planId, operator) {
 
     if (["draft", "reviewing", "approved"].includes(plan.status)) {
       for (const dispatch of plan.dispatches) {
-        const toStation = await Station.findByPk(dispatch.toStationId, {
+        await capacityLedger.releasePreOccupied(
+          dispatch.toStationId,
+          dispatch.tons,
           transaction,
-          lock: transaction.LOCK.UPDATE,
-        });
-        if (toStation) {
-          toStation.preOccupied = Math.max(
-            0,
-            parseFloat(toStation.preOccupied || 0) - parseFloat(dispatch.tons),
-          );
-          await toStation.save({ transaction });
-        }
+        );
       }
     }
 
@@ -849,80 +543,8 @@ async function cancelDispatchPlan(planId, operator) {
 }
 
 async function getExternalDispatchStatistics() {
-  const externalDemands = await Demand.findAll({
-    where: { isExternal: true },
-    include: [{ model: Dispatch, as: "dispatches" }],
-  });
-
-  const totalDemandTons = externalDemands.reduce(
-    (sum, d) => sum + parseFloat(d.totalTons),
-    0,
-  );
-  const completedDemands = externalDemands.filter(
-    (d) => d.status === "completed",
-  ).length;
-  const pendingDemands = externalDemands.filter(
-    (d) => d.status !== "completed",
-  ).length;
-
-  const allDispatches = externalDemands.flatMap((d) => d.dispatches);
-  const totalDispatchTons = allDispatches.reduce(
-    (sum, d) => sum + parseFloat(d.tons),
-    0,
-  );
-  const totalCost = allDispatches.reduce(
-    (sum, d) => sum + parseFloat(d.transportCost || 0),
-    0,
-  );
-  const completedDispatches = allDispatches.filter(
-    (d) => d.status === "completed",
-  ).length;
-  const totalActualTons = allDispatches
-    .filter((d) => d.status === "completed")
-    .reduce((sum, d) => sum + parseFloat(d.actualTons || 0), 0);
-
-  const provinceStats = {};
-  for (const demand of externalDemands) {
-    const province = demand.externalProvince || "未知";
-    if (!provinceStats[province]) {
-      provinceStats[province] = {
-        demandCount: 0,
-        demandTons: 0,
-        dispatchCount: 0,
-        dispatchTons: 0,
-        completedTons: 0,
-      };
-    }
-    provinceStats[province].demandCount++;
-    provinceStats[province].demandTons += parseFloat(demand.totalTons);
-    provinceStats[province].dispatchCount += demand.dispatches.length;
-    provinceStats[province].dispatchTons += demand.dispatches.reduce(
-      (sum, d) => sum + parseFloat(d.tons),
-      0,
-    );
-    provinceStats[province].completedTons += demand.dispatches
-      .filter((d) => d.status === "completed")
-      .reduce((sum, d) => sum + parseFloat(d.actualTons || 0), 0);
-  }
-
-  return {
-    code: 200,
-    data: {
-      summary: {
-        totalDemands: externalDemands.length,
-        completedDemands,
-        pendingDemands,
-        totalDemandTons: parseFloat(totalDemandTons.toFixed(2)),
-        totalDispatches: allDispatches.length,
-        completedDispatches,
-        totalDispatchTons: parseFloat(totalDispatchTons.toFixed(2)),
-        totalActualTons: parseFloat(totalActualTons.toFixed(2)),
-        totalCost: parseFloat(totalCost.toFixed(2)),
-      },
-      byProvince: provinceStats,
-      details: externalDemands,
-    },
-  };
+  const ledger = await statisticsAggregator.getExternalDispatchLedger();
+  return { code: 200, data: ledger };
 }
 
 async function matchDemand(demandId) {
@@ -939,13 +561,7 @@ async function matchAllDemands() {
     where: { status: { [Op.in]: ["pending", "partial"] } },
   });
 
-  const sortedDemands = demands
-    .map((demand) => ({
-      demand,
-      urgencyScore: getUrgencyScore(demand),
-    }))
-    .sort((a, b) => b.urgencyScore - a.urgencyScore)
-    .map((item) => item.demand);
+  const sortedDemands = matchEngine.sortDemandsByUrgency(demands);
 
   const results = [];
   for (const demand of sortedDemands) {

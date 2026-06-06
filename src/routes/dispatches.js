@@ -4,6 +4,7 @@ const { Dispatch, Station, Demand } = require("../models");
 const { Op } = require("sequelize");
 const sequelize = require("../config/database");
 const dispatchService = require("../services/dispatchService");
+const capacityLedger = require("../services/capacityLedger");
 
 router.get("/", async (req, res) => {
   try {
@@ -34,8 +35,6 @@ router.get("/", async (req, res) => {
       where.isSplitDispatch = isSplitDispatch === "true";
     if (planId) where.planId = planId;
     if (isExternal !== undefined) {
-      const { Demand } = require("../models");
-      const { Op } = require("sequelize");
       const externalDemands = await Demand.findAll({
         where: { isExternal: isExternal === "true" },
         attributes: ["id"],
@@ -171,7 +170,7 @@ router.post("/:id/complete", async (req, res) => {
       return res.status(400).json({ code: 400, message: "请填写实际烘干吨数" });
     }
 
-    const actual = parseFloat(actualTons);
+    const actual = capacityLedger.parseNum(actualTons);
     if (actual < 0) {
       await transaction.rollback();
       return res
@@ -179,16 +178,12 @@ router.post("/:id/complete", async (req, res) => {
         .json({ code: 400, message: "实际烘干吨数不能为负数" });
     }
 
-    const toStation = await Station.findByPk(dispatch.toStationId, {
+    await capacityLedger.adjustOccupiedForCompletion(
+      dispatch.toStationId,
+      dispatch.tons,
+      actual,
       transaction,
-      lock: transaction.LOCK.UPDATE,
-    });
-    if (toStation) {
-      const originalTons = parseFloat(dispatch.tons);
-      const diff = originalTons - actual;
-      toStation.occupied = Math.max(0, parseFloat(toStation.occupied) - diff);
-      await toStation.save({ transaction });
-    }
+    );
 
     dispatch.actualTons = actual;
     dispatch.completedAt = new Date();
@@ -206,12 +201,12 @@ router.post("/:id/complete", async (req, res) => {
         transaction,
       });
       const totalCompleted = allDispatches.reduce(
-        (sum, d) => sum + parseFloat(d.actualTons || 0),
+        (sum, d) => sum + capacityLedger.parseNum(d.actualTons || 0),
         0,
       );
       demand.remainingTons = Math.max(
         0,
-        parseFloat(demand.totalTons) - totalCompleted,
+        capacityLedger.parseNum(demand.totalTons) - totalCompleted,
       );
       if (demand.remainingTons <= 0) {
         demand.status = "completed";
@@ -251,17 +246,11 @@ router.post("/:id/cancel", async (req, res) => {
         .json({ code: 400, message: "已完成的调度单无法取消" });
     }
 
-    const toStation = await Station.findByPk(dispatch.toStationId, {
+    await capacityLedger.releaseOccupied(
+      dispatch.toStationId,
+      dispatch.tons,
       transaction,
-      lock: transaction.LOCK.UPDATE,
-    });
-    if (toStation) {
-      toStation.occupied = Math.max(
-        0,
-        parseFloat(toStation.occupied) - parseFloat(dispatch.tons),
-      );
-      await toStation.save({ transaction });
-    }
+    );
 
     const demand = await Demand.findByPk(dispatch.demandId, {
       transaction,
@@ -269,11 +258,15 @@ router.post("/:id/cancel", async (req, res) => {
     });
     if (demand) {
       demand.remainingTons =
-        parseFloat(demand.remainingTons) + parseFloat(dispatch.tons);
+        capacityLedger.parseNum(demand.remainingTons) +
+        capacityLedger.parseNum(dispatch.tons);
       if (demand.status === "completed") {
         demand.status = "partial";
       }
-      if (parseFloat(demand.remainingTons) >= parseFloat(demand.totalTons)) {
+      if (
+        capacityLedger.parseNum(demand.remainingTons) >=
+        capacityLedger.parseNum(demand.totalTons)
+      ) {
         demand.status = "pending";
         demand.remainingTons = demand.totalTons;
       }
